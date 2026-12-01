@@ -173,7 +173,11 @@ per step; the tuned baseline's step is 29 ms.
 - One model, one workload, H200 NVL only. The table was chosen from single-kernel timings.
 - "Batch-invariant" for the tuned configuration rests on the kernel-level check, two schedules of the baseline (128
   and 256 concurrent sequences, 300/300 identical) and the prover's different schedule reproducing the baseline.
-- RL and pretraining were not run with the table.
+- RL and pretraining were not run with the table, and they may not work with it. The opaque operator has no
+  gradient formula, and with `VARENA_TRITON_GEMM=1` the scheme plugin's `aten::linear` override resolves to it, so
+  anything that trains through that path (the RL baseline, the RL cheater) may fail under `VA_TUNED=1`. This is
+  reasoning from the code, not a test result. Restricting the operator to inference would be a small change; it was
+  left out because it could not be tested.
 - `--max-batched-tokens 2048` with a pad probe taken at 1,024 runs out of GPU memory; not pursued.
 
 ## Questions this raises
