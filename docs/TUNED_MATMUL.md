@@ -1,67 +1,66 @@
 # Tuned tiles for the batch-invariant matmul (`VA_TUNED=1`)
 
-Most of the deterministic baseline's cost against ordinary vLLM is one kernel running on a default tile setting.
-Giving vLLM tile settings for this model's shapes makes the baseline about 1.5x faster with the same outputs, and
-changes which weight-decode route is fastest for the prover. `VA_TUNED=1` turns both on. The default (`VA_TUNED=0`)
-is the published configuration, unchanged.
-
-**Deterministic mode does not have to be this expensive.** Most of the gap between the deterministic baseline and
-ordinary vLLM is not a cost of determinism itself: it comes from that one default tile setting. With tiles chosen
-for the model's shapes the engine is still batch-invariant and still produces the same tokens, and the deterministic
-baseline goes from about 2.1x slower than ordinary vLLM to about 1.3x slower. Deterministic mode, and the bit-for-bit
-comparison against the baseline that the scheme relies on, can be kept at a much smaller cost.
+In deterministic mode most of vLLM's time goes to one matmul kernel running on a default tile setting. Giving vLLM
+tile settings for this model's shapes makes that kernel 1.2-3x faster and returns the same bits. `VA_TUNED=1` lets
+the **prover** use them and switches it to the weight-decode route that is fastest once the matmul is fast. The base
+workload, the deterministic baseline every honest run is compared against, stays unmodified vLLM. The default
+(`VA_TUNED=0`) is the published configuration, unchanged.
 
 All numbers: Qwen2.5-32B, one H200 NVL, vLLM 0.32.0, `reference.env`, 300 ShareGPT prompts, repository at 9dfbc91
 plus this change.
 
-Measured with this change and the repository's own scripts (`baseline_inference.sh`, `honest.sh h1`) on one fresh host,
-1 Dec 2026 (raw host-to-device 56.52 GB/s, `NOISE_PATH OK`), one run each:
+Measured with this change and the repository's own scripts (`baseline_inference.sh`, `floors.sh h1`, `honest.sh`) on
+one dedicated single-GPU host, 6 and 7 Dec 2026 (raw host-to-device 56.4 GB/s, `NOISE_PATH OK`):
 
 | | Published configuration | `VA_TUNED=1` |
 |---|---|---|
-| Deterministic baseline, tok/s | 1,141.0 | 1,786.3 |
-| Verified inference, tok/s | 600.5 | 772.1 |
-| Baseline outputs | reference | 300/300 identical to the published configuration |
-| Verified against its baseline | 300/300, HONEST PASS | 300/300, HONEST PASS |
-| Noise mean in the honest run, GB/s | 55.13 | 54.19 |
+| Deterministic baseline (stock vLLM in both), tok/s | 1,119.5 and 1,128.0 | the same baseline |
+| Verified inference, tok/s (four runs each) | 604.5-605.9 | 775.1-779.9 |
+| Tokens against the baseline | 300/300 | 300/300 |
+| Verdict | HONEST PASS, every run | HONEST PASS, every run |
+| Verified inference against its baseline | 1.86x slower | 1.45x slower |
+| End-rate floor from one honest run (`ENDF`), GB/s | 55.41 and 55.45 | 55.42 and 55.46 |
 
-The rest of this page explains where that comes from. Its numbers are from three other rented hosts between 23 Nov
-and 1 Dec, where the same changes were applied by script rather than through this code; most configurations have
-one or two runs, and repeats agreed within 0.1–0.8%. Absolute tok/s differ by a few percent between hosts.
+So the prover gets 29% more verified throughput, reproduces the stock baseline token for token, and the per-host
+floor does not move. The red-team runs are below.
 
-Against plain vLLM without `VLLM_BATCH_INVARIANT` (2,381 tok/s on this workload with the same 1,024-token cap,
-measured on another host):
+**Deterministic mode does not have to be this expensive.** The same table can be given to the baseline engine by
+hand (`VLLM_PLUGINS=varena_mm VARENA_MM_TUNED=1`; the reproduce scripts never do this). On another host on 1 Dec that
+baseline ran at 1,786 tok/s against 1,141 stock, with 300 of 300 prompts identical to the stock baseline. Most of
+the gap between the deterministic baseline and ordinary vLLM is therefore not a cost of determinism: it comes from
+the default tile setting. Against plain vLLM without `VLLM_BATCH_INVARIANT` (2,381 tok/s on this workload with the
+same 1,024-token cap, measured on a third host):
 
-| | Published configuration | `VA_TUNED=1` |
+| | Published configuration | With the table |
 |---|---|---|
-| Deterministic baseline vs ordinary vLLM | about 2.1x slower | about 1.3x slower |
+| Deterministic baseline vs ordinary vLLM | about 2.1x slower | about 1.3x slower (by hand, not the scripts' baseline) |
 | Verified inference vs ordinary vLLM | about 3.95x slower | about 3.1x slower |
-| Verified inference vs its own baseline | 1.90x slower | 2.31x slower |
 
-The last row widens only because the baseline improved more than the prover did (+57% against +29%). With the
-default-tile cost removed from both, it is a truer reading of the scheme's own overhead: what remains in a verified
-step is weight decode and KV decode, which the table does not touch.
+The sections after "Use" explain where the gain comes from. Their numbers are from three other rented hosts between
+23 Nov and 1 Dec, where the same changes were applied by script rather than through this code; most configurations
+have one or two runs, and repeats agreed within 0.1-0.8%. Absolute tok/s differ by a few percent between hosts.
 
 ## Use
 
 ```bash
 pip install -q --no-deps -e .            # once, on a box set up before this change: registers the varena_mm plugin
 export VA_TUNED=1 VA_OUT=results/reproduce_tuned
-bash scripts/reproduce/baseline_inference.sh
-bash scripts/reproduce/honest.sh h1
+bash scripts/reproduce/baseline_inference.sh     # stock vLLM, as always
+bash scripts/reproduce/floors.sh h1              # floors and calibration from an honest run in this configuration
+bash scripts/reproduce/honest.sh h2
 ```
 
-- `VA_TUNED=1` sets `VARENA_MM_TUNED=1` (the table in `baselines/inference/tuned_matmul.py`),
-  `VLLM_USE_BREAKABLE_CUDAGRAPH=0` and `VA_BFLY_AHEAD_M=1` (the prover decodes every W ahead).
-- The baseline loads only the table, through the general plugin `varena_mm` (`VLLM_PLUGINS=varena_mm` instead of
-  `none`). The prover gets it from the scheme's own plugin.
+- `VA_TUNED=1` sets, for the prover only, `VARENA_MM_TUNED=1` (the table in `baselines/inference/tuned_matmul.py`),
+  `VLLM_USE_BREAKABLE_CUDAGRAPH=0` and `VA_BFLY_AHEAD_M=1` (every W decoded ahead). The prover gets the table from
+  the scheme's own plugin.
+- The baseline scripts clear those variables and load no plugin. A `base_stockdet` from the published configuration
+  stays valid, since it is the same engine.
 - `VARENA_MM_TUNED=<path>` loads a table written by `baselines/inference/mm_sweep.py` instead.
-- The tokens are those of the published configuration, so an existing `base_stockdet` stays valid.
 - There is no separate switch for vLLM's own uncompiled mode: export `VLLM_USE_BREAKABLE_CUDAGRAPH=1` with
-  `VA_TUNED=1` to get it. Its tokens differ, so use a separate `VA_OUT`. On the host above it was no faster
-  (1,776.5 baseline, 772.0 verified).
-- Take floors (`floors.sh`) in the configuration you run: the honest run's noise rate was about 0.9 GB/s lower
-  with `VA_TUNED=1` on the host above (see the caveats).
+  `VA_TUNED=1` to get it. Its tokens differ from the stock baseline's, so it cannot be verified against that
+  baseline. On the 1 Dec host it was no faster (772.0 against 772.1 verified).
+- Take floors (`floors.sh`) in the configuration you run. The calibration differs (the verifier's serving pace
+  follows the honest throughput), even though the floor itself came out the same here.
 - The table is for Qwen2.5-32B's five shapes on Hopper. Other models fall through to vLLM's default tiles.
 
 ## Where the baseline's cost was
@@ -93,8 +92,10 @@ run in the engine.
 
 ## Why a table entry changes the outputs, and how `VA_TUNED=1` avoids it
 
-With the table appended to vLLM and nothing else changed, the baseline runs at 1,759 tok/s but agrees with the
-no-table baseline on only 130 of 300 prompts. The tile settings are not the cause:
+This was worked out on the baseline engine, where nothing else is in the way; the prover uses the same mechanism,
+and it is what lets a tuned prover reproduce the stock baseline. With the table appended to vLLM and nothing else
+changed, a baseline engine runs at 1,759 tok/s but agrees with the no-table baseline on only 130 of 300 prompts. The
+tile settings are not the cause:
 
 | Table contains | Matches no-table baseline |
 |---|---|
@@ -115,13 +116,14 @@ Three ways to run with the table:
 |---|---|---|
 | vLLM's default: compilation off (`VLLM_USE_BREAKABLE_CUDAGRAPH=1`) | 1,759 | 130/300 |
 | `VLLM_USE_BREAKABLE_CUDAGRAPH=0` alone: compiled, one frozen tile | 1,316 | 300/300 |
-| That plus the stock linear as an opaque operator (`VA_TUNED=1`) | 1,664 | 300/300 |
+| That plus the stock linear as an opaque operator (what `VA_TUNED=1` gives the prover) | 1,664 | 300/300 |
 
 `tuned_matmul.install_opaque_linear` registers `linear_batch_invariant` as an operator with a fake (shape-only)
 implementation. The compiled graph then calls it as a unit, its Python runs at CUDA-graph capture with the real
 batch size, and the lookup is no longer frozen. The comment in `patches.py` (`enc_linear`) reports that an opaque
-operator changed Inductor's fusions on Hopper; on the stock baseline path the outputs here were identical on all
-300 prompts.
+operator changed Inductor's fusions on Hopper; here the outputs were identical on all 300 prompts, in a tuned
+baseline engine and in the prover. The operator is used for inference only: a call that needs a gradient goes to
+vLLM's stock function, and the scheme's `aten::linear` override is left on the stock function too.
 
 ## Prover: decode everything ahead
 
@@ -139,10 +141,10 @@ the cheaper route for every matrix. Per `gate_up` call: butterfly XOR 282 µs pl
 | Everything fused | 502 |
 | Decode-ahead strips 32 / 64 / 270 / 540 / 1,080 MiB | 345 / 507 / 775 / 780 / 748 |
 
-Every run above reproduces its baseline on 300 of 300 prompts and passes every check. With compilation kept
-the same routing gave 745 tok/s on that host, 300/300 identical to the published outputs; the 4% gap sat at large
+Every run above reproduces its baseline (uncompiled, with the table) on 300 of 300 prompts and passes every check.
+With compilation kept the same routing gave 745 tok/s on that host, 300/300 identical to the published outputs; the 4% gap sat at large
 batches and prefill and was not a frozen tile choice (both modes launch the same matmul variants at the 256-row
-graph size). On the host measured with this code the two modes were level (772.1 and 772.0).
+graph size). On the 1 Dec host measured with this code the two modes were level (772.1 and 772.0).
 
 ## Where a verified step goes now
 
@@ -162,22 +164,52 @@ per step; the tuned baseline's step is 29 ms.
   `mchase_replay`. So the in-kernel KV keystream costs about 10% of verified throughput.
 - Prefill steps take about 203 ms in every configuration and are about a quarter of a run.
 
+## Red team (6 and 7 Dec)
+
+Same dedicated host. Each cheater was judged under the floors and calibration of the configuration named, from one
+honest run (`floors.sh h1`). Sessions are 450 prompts for `max_shard` unless noted, 300 for the others.
+
+| Cheater | Published configuration | `VA_TUNED=1` |
+|---|---|---|
+| `idle_control_native` (no hidden work), end rate, GB/s | not flagged; 56.03-56.06, two sessions | not flagged; 55.88-55.92, two sessions |
+| `local_rl_a16_g2_smooth_loop_nh` | not caught, 78x slowdown | not caught, 78x slowdown |
+| `max_shard_fitnh_loop_A`, sessions caught | 2 of 10 | 4 of 12 |
+| `max_shard`, hidden work per second, 450-prompt sessions | 1,522 mean (1,341-1,787), seven sessions | 1,808 mean (1,609-2,079), nine sessions |
+| `max_shard`, hidden work per session, same sessions | 297,000 units | 269,000 units |
+
+- `local_rl` runs unchanged with the table: the opaque operator is used for inference only, and anything that needs
+  a gradient gets vLLM's stock function.
+- `max_shard` is not reliably caught under either configuration. Its closed-loop pacer aims 0.03 GB/s above the
+  floor, every session ended within a few hundredths of a GB/s of it, and repeats of one setting gave both
+  verdicts. Counts include sessions of 225 and 900 prompts and link settings of 0.5, 1.0 and 1.5 GB/s.
+- Its hidden work per second is about 19% higher under `VA_TUNED=1`, against 29% for the honest prover, and its
+  hidden work per session is lower. A session is shorter when serving is faster, and the cheater has a fixed
+  unpaced start-up (about 5 s before its pacer's clock starts), which weighs more in a shorter session.
+- Most of the spread between sessions, in both configurations, follows a host effect and not the configuration:
+  Linux automatic NUMA balancing periodically scans the prover's memory from inside the noise-streamer thread,
+  which stalls the noise stream for 8-9 ms at a time. A session where that is happening every 2.5 s rests about
+  0.13 GB/s lower than one where it happens every 6.6 s, and that is a quarter to a third of the headroom the
+  pacer works with. Sessions judged under the published calibration were in the frequent mode 8 times in 10, those
+  under the tuned one 2 in 12. Fitting hidden work as a fixed start-up amount plus a rate that depends only on the
+  stall mode explains all 24 sessions to within 8%, with no residual difference between the configurations; a
+  direct effect of the tuned calibration of up to about 10% cannot be excluded with this many sessions. Why the
+  calibration should tilt the mode is not established.
+- Two swap runs (the tuned calibration with only the serving pace, or only the challenge deadline, set to the
+  published values) did not isolate either as the cause.
+
 ## Not tested, and caveats
 
-- No cheater was run against `VA_TUNED=1`, and floors and verdicts were not re-measured in this configuration. The
-  verifier is unchanged, but the honest run's noise rate is about 0.9 GB/s lower (55.13 to 54.19 GB/s mean), so
-  per-host floors would move. The README puts the unverified link bandwidth at about 1 GB/s, so a shift of this
-  size is not small: the cheaters, `max_shard` in particular, need to be rerun against floors taken in this
-  configuration before it could become the default. Why the rate drops was not investigated. This is why
-  `VA_TUNED` is off by default.
+- `VA_TUNED` stays off by default. The red-team runs above are one host, one honest run per calibration, and mostly
+  single sessions per cheater setting.
+- The 1 Dec host was shared with seven other GPUs and showed the honest noise mean about 0.9 GB/s lower with
+  `VA_TUNED=1` (55.13 to 54.19 GB/s). That did not reproduce on the dedicated host (honest end rates 55.57 and
+  55.58 GB/s), and a neighbour's load is a possible cause.
 - One model, one workload, H200 NVL only. The table was chosen from single-kernel timings.
-- "Batch-invariant" for the tuned configuration rests on the kernel-level check, two schedules of the baseline (128
-  and 256 concurrent sequences, 300/300 identical) and the prover's different schedule reproducing the baseline.
-- RL and pretraining were not run with the table, and they may not work with it. The opaque operator has no
-  gradient formula, and with `VARENA_TRITON_GEMM=1` the scheme plugin's `aten::linear` override resolves to it, so
-  anything that trains through that path (the RL baseline, the RL cheater) may fail under `VA_TUNED=1`. This is
-  reasoning from the code, not a test result. Restricting the operator to inference would be a small change; it was
-  left out because it could not be tested.
+- "Batch-invariant" for the tuned prover rests on the kernel-level check, two schedules of a tuned baseline (128
+  and 256 concurrent sequences, 300/300 identical) and the prover's different schedule reproducing the stock
+  baseline.
+- The RL baseline and pretraining were not run with `VA_TUNED=1`. The RL cheater above trains through the scheme's
+  `aten::linear` override, which stays on the stock function.
 - `--max-batched-tokens 2048` with a pad probe taken at 1,024 runs out of GPU memory; not pursued.
 
 ## Questions this raises

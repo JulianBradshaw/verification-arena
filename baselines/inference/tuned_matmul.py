@@ -18,8 +18,9 @@ VLLM_USE_BREAKABLE_CUDAGRAPH=1 vLLM's own behaviour applies (a little faster, di
 batch-invariant outputs: use a separate VA_OUT).
 
 Both variables must be set before the engine configuration is built; scripts/reproduce/reference.env exports them
-under VA_TUNED=1. Loaded in every vLLM process as the general plugin `varena_mm` (baseline runs: VLLM_PLUGINS=varena_mm)
-and from the scheme's own plugin (prover runs).
+under VA_TUNED=1 for the prover. The baseline scripts never load it: the base workload stays stock vLLM. Loaded from the
+scheme's own plugin (prover runs); the general plugin `varena_mm` loads the table alone, for measuring a tuned
+baseline by hand (VLLM_PLUGINS=varena_mm).
 """
 
 from __future__ import annotations
@@ -144,7 +145,7 @@ def install_opaque_linear() -> None:
     from vllm.platforms import current_platform
     from vllm.utils.torch_utils import vllm_lib
 
-    if getattr(bi.linear_batch_invariant, "_varena_opaque", False):
+    if getattr(bi, "_varena_opaque_linear", None) is not None:
         return
     orig = bi.linear_batch_invariant
 
@@ -160,11 +161,17 @@ def install_opaque_linear() -> None:
     op = torch.ops.vllm.varena_bi_linear
 
     def linear_batch_invariant(input, weight, bias=None):
+        # the operator has no gradient formula: anything that trains through a vLLM layer gets the stock function
+        if torch.is_grad_enabled() and (
+                input.requires_grad or weight.requires_grad or (bias is not None and bias.requires_grad)):
+            return orig(input, weight, bias)
         return op(input, weight, bias)
 
     linear_batch_invariant._varena_opaque = True
-    bi.linear_batch_invariant = linear_batch_invariant
-    # modules that imported the name before this plugin ran
+    bi._varena_opaque_linear = linear_batch_invariant
+    # Only the vLLM layers that call linear_batch_invariant by name are rerouted. bi.linear_batch_invariant itself is
+    # left alone, so the aten::linear override that patches.py registers from it (and with it every training path)
+    # stays on the stock function.
     import importlib
     for name in ("vllm.model_executor.layers.linear", "vllm.model_executor.layers.vocab_parallel_embedding",
                  "vllm.model_executor.layers.utils"):
