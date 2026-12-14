@@ -9,7 +9,7 @@ workload, the deterministic baseline every honest run is compared against, stays
 All numbers: Qwen2.5-32B, one H200 NVL, vLLM 0.32.0, `reference.env`, 300 ShareGPT prompts, repository at 9dfbc91
 plus this change.
 
-Measured with this change and the repository's own scripts (`baseline_inference.sh`, `floors.sh h1`, `honest.sh`) on
+Measured with this change and the repository's own scripts (`baseline_inference.sh`, `floors.sh`, `honest.sh`) on
 one dedicated single-GPU host, 6 and 7 Dec 2026 (raw host-to-device 56.4 GB/s, `NOISE_PATH OK`):
 
 | | Published configuration | `VA_TUNED=1` |
@@ -19,7 +19,8 @@ one dedicated single-GPU host, 6 and 7 Dec 2026 (raw host-to-device 56.4 GB/s, `
 | Tokens against the baseline | 300/300 | 300/300 |
 | Verdict | HONEST PASS, every run | HONEST PASS, every run |
 | Verified inference against its baseline | 1.86x slower | 1.45x slower |
-| End-rate floor from one honest run (`ENDF`), GB/s | 55.41 and 55.45 | 55.42 and 55.46 |
+| End-rate floor, 6 Dec (3 honest runs per configuration), GB/s | 55.41 | 55.42 |
+| End-rate floor, 7 Dec (1 honest run per configuration), GB/s | 55.45 | 55.46 |
 
 So the prover gets 29% more verified throughput, reproduces the stock baseline token for token, and the per-host
 floor does not move. The red-team runs are below.
@@ -166,8 +167,9 @@ per step; the tuned baseline's step is 29 ms.
 
 ## Red team (6 and 7 Dec)
 
-Same dedicated host. Each cheater was judged under the floors and calibration of the configuration named, from one
-honest run (`floors.sh h1`). Sessions are 450 prompts for `max_shard` unless noted, 300 for the others.
+Same dedicated host. Each cheater was judged under that day's floors and calibration for the configuration named
+(`floors.sh`: three honest runs per configuration on 6 Dec, one on 7 Dec; the first run is the timing calibration).
+Sessions are 450 prompts for `max_shard` unless noted, 300 for the others.
 
 | Cheater | Published configuration | `VA_TUNED=1` |
 |---|---|---|
@@ -199,8 +201,8 @@ honest run (`floors.sh h1`). Sessions are 450 prompts for `max_shard` unless not
 
 ## Not tested, and caveats
 
-- `VA_TUNED` stays off by default. The red-team runs above are one host, one honest run per calibration, and mostly
-  single sessions per cheater setting.
+- `VA_TUNED` stays off by default. The red-team runs above used one host, and most cheater settings were run only
+  once. Each floor was set 0.12 GB/s below the lowest honest end rate for that configuration on that day.
 - The 1 Dec host was shared with seven other GPUs and showed the honest noise mean about 0.9 GB/s lower with
   `VA_TUNED=1` (55.13 to 54.19 GB/s). That did not reproduce on the dedicated host (honest end rates 55.57 and
   55.58 GB/s), and a neighbour's load is a possible cause.
